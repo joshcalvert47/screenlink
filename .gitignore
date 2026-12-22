@@ -2,3 +2,5 @@
 build/
 ScreenLink.app/
 .freebuff/
+__pycache__/
+*.pyc
