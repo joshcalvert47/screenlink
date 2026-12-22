@@ -1,6 +1,6 @@
 // Network.framework needs macOS 10.14/10.15, so this file provides the small part of its API
 // that ScreenLink uses (NWEndpoint, NWConnection, NWListener, NWBrowser, NWParameters) on top
-// of BSD sockets and the dns_sd Bonjour API. It compiles for macOS 10.13 and later.
+// of BSD sockets and the dns_sd Bonjour API. It compiles for macOS 10.10 and later.
 import Foundation
 import Darwin
 import dnssd
@@ -460,6 +460,9 @@ final class NWConnection {
         io.async { [weak self] in
             guard let self = self else { return }
             let (data, error) = self.readSome(minimum: minimumIncompleteLength, maximum: maximumLength)
+            // A closed or broken connection is a state change too: report it so the owner
+            // knows the peer went away, instead of waiting for a state event that never comes.
+            if let error = error, !self.isCancelled() { self.fail(error) }
             self.callOnUser { completion(data, nil, false, error) }
         }
     }
@@ -488,7 +491,8 @@ final class NWConnection {
             if n > 0 {
                 out.append(contentsOf: chunk[0..<n])
             } else if n == 0 {
-                break
+                // Peer closed the connection.
+                return (out.isEmpty ? nil : out, .posix(ECONNRESET))
             } else {
                 if errno == EINTR || errno == EAGAIN { continue }
                 return (out.isEmpty ? nil : out, .posix(errno))

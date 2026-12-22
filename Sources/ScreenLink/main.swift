@@ -59,12 +59,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         registerDefaults()
         pairingCode = UserDefaults.standard.string(forKey: "pairingCode") ?? randomCode()
-        statusItem.button?.imagePosition = .imageLeft
-        updateIcon()
 
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+        if let button = statusItem.button {
+            button.imagePosition = .imageLeft
+        }
+        updateIcon()
 
         HotKey.shared.handler = { [weak self] in self?.toggleSendingShortcut() }
         HotKey.shared.register()
@@ -88,7 +90,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         b.start(queue: .main)
         browser = b
-        probeTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        probeTimer = scheduledTimer(every: 5, repeats: true) { [weak self] in
             self?.probeAll()
             self?.scanEthernet()
         }
@@ -142,9 +144,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateIcon() {
         let state: IconState = targets.isEmpty ? (receiver != nil ? .receiving : .idle) : .sending
-        statusItem.button?.image = makeStatusIcon(state)
         let statsText = combinedStats
-        statusItem.button?.title = (state == .sending && showStats && !statsText.isEmpty) ? " " + statsText : ""
+        let title = (state == .sending && showStats && !statsText.isEmpty) ? " " + statsText : ""
+        if let button = statusItem.button {
+            button.image = makeStatusIcon(state)
+            button.title = title
+        } else {
+            // macOS 10.10 can leave `button` nil until the item is shown; the older
+            // properties still display it.
+            statusItem.image = makeStatusIcon(state)
+            statusItem.title = title
+        }
     }
 
     private var combinedStats: String {
@@ -582,15 +592,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Keeps trying while the user still wants to send, so the stream comes back by itself
+    /// when the cable is plugged in again or the receiver starts listening again.
     private func scheduleReconnect(_ ep: NWEndpoint) {
-        guard autoReconnect, reconnectWork[ep] == nil, var target = targets[ep], target.attempts < 4 else { return }
+        guard autoReconnect, reconnectWork[ep] == nil, var target = targets[ep] else { return }
         target.attempts += 1
         targets[ep] = target
+        statusText = "Waiting for connection to \(target.name)…"
+        senders[ep] = nil
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.reconnectWork[ep] = nil
             guard let t = self.targets[ep] else { return }
-            self.statusText = "Reconnecting to \(t.name)…"
             self.launchSender(for: t)
         }
         reconnectWork[ep] = work

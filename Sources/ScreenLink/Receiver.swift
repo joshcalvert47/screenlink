@@ -1,6 +1,7 @@
 import Cocoa
 import VideoToolbox
 import AVFoundation
+import CoreMedia
 import CoreGraphics
 import ImageIO
 
@@ -133,6 +134,9 @@ final class Receiver {
     private var fmt: CMVideoFormatDescription?
     private var screenObserver: NSObjectProtocol?
     private let responder = DiscoveryResponder()
+    /// Macs allowed once during this run, so a sender that reconnects after a drop does not
+    /// get asked again.
+    private var sessionApproved = Set<String>()
 
     let layer = AVSampleBufferDisplayLayer()
     let overlay = PointerOverlayView()
@@ -256,8 +260,7 @@ final class Receiver {
 
         overlay.wantsLayer = true
         overlay.autoresizingMask = [.width, .height]
-        overlay.idleText = code.isEmpty ? "ScreenLink — waiting for a sender"
-                                       : "ScreenLink — pairing code \(code)"
+        overlay.idleText = waitingText
 
         let root = NSView()
         root.wantsLayer = true
@@ -445,7 +448,7 @@ final class Receiver {
             log("receiver: control channel from \(a.name)")
             return
         }
-        if askBeforeAccept && !approvedNames().contains(a.name) {
+        if askBeforeAccept && !approvedNames().contains(a.name) && !sessionApproved.contains(a.name) {
             log("receiver: asking whether to allow \(a.name)")
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
@@ -467,6 +470,7 @@ final class Receiver {
             self?.overlay.pointer = nil
             self?.overlay.idleText = nil
             self?.window?.title = "ScreenLink — streaming from \(name)"
+            self?.window?.makeKeyAndOrderFront(nil)
         }
         send(c, packet(Pkt.authResult, Data([1])))
         sendHello(to: c)
@@ -478,15 +482,19 @@ final class Receiver {
         guard c === videoConn else { return }
         videoConn = nil
         videoAuthorized = false
+        sps = nil; pps = nil; fmt = nil
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            // Drop the last picture so the window goes black, then show the waiting text.
+            self.layer.flush()
+            self.layer.backgroundColor = NSColor.black.cgColor
             self.overlay.pointer = nil
+            self.overlay.cursorImage = nil
             self.overlay.videoSize = .zero
-            self.overlay.idleText = self.code.isEmpty ? "ScreenLink — waiting for a sender"
-                                                     : "ScreenLink — pairing code \(self.code)"
-            self.window?.title = "ScreenLink Receiver"
+            self.overlay.idleText = self.waitingText
+            self.window?.title = "ScreenLink — waiting for connection"
         }
-        log("receiver: sender disconnected")
+        log("receiver: sender disconnected — waiting for connection")
     }
 
     private func reject(_ c: NWConnection) {
@@ -496,6 +504,11 @@ final class Receiver {
         c.send(content: packet(Pkt.authResult, Data([0])), completion: .contentProcessed { _ in
             c.cancel()
         })
+    }
+
+    private var waitingText: String {
+        code.isEmpty ? "Waiting for connection…"
+                    : "Waiting for connection… · pairing code \(code)"
     }
 
     private func approvedNames() -> [String] {
@@ -511,7 +524,10 @@ final class Receiver {
         alert.addButton(withTitle: "Always Allow")
         alert.addButton(withTitle: "Deny")
         let response = alert.runModal()
-        if response == .alertFirstButtonReturn { return true }
+        if response == .alertFirstButtonReturn {
+            sessionApproved.insert(name)
+            return true
+        }
         if response == .alertSecondButtonReturn {
             var names = approvedNames()
             names.append(name)

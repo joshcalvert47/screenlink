@@ -9,19 +9,26 @@ rm -rf build $APP; mkdir -p build $APP/Contents/MacOS $APP/Contents/Frameworks/x
 
 build() {  # $1 = target triple, $2 = output, $3 = runtime rpath
   swiftc -O -swift-version 5 -target "$1" -import-objc-header $HDR $SRC \
-    -Xlinker -rpath -Xlinker "$3" \
-    -Xlinker -undefined -Xlinker dynamic_lookup -o "$2"
+    -framework CoreMedia -framework CoreVideo \
+    -Xlinker -rpath -Xlinker "$3" -o "$2"
 }
-# macOS 10.13 has no Swift runtime in the OS, so the x86_64 slice loads the embedded copy.
-# macOS 10.14.4+ and all arm64 systems use the runtime that ships with the OS.
-build x86_64-apple-macos10.13 build/x86_64 @executable_path/../Frameworks/x86_64
-build arm64-apple-macos11.0   build/arm64  @executable_path/../Frameworks/arm64
+# macOS 10.10–10.14 have no Swift runtime in the OS, so the x86_64 slice loads the embedded copy.
+# macOS 10.14.5+ and all arm64 systems use the runtime that ships with the OS.
+build x86_64-apple-macos10.10 build/x86_64 @executable_path/../Frameworks/x86_64
+build arm64-apple-macos11.0    build/arm64  @executable_path/../Frameworks/arm64
 
 lipo -create build/x86_64 build/arm64 -o $APP/Contents/MacOS/ScreenLink
 
-# Embed the x86_64 Swift runtime for macOS 10.13/10.14.
+# Embed the x86_64 Swift runtime (its dylibs deploy back to macOS 10.9).
 SWIFT_LIB="$(dirname "$(xcrun --find swiftc)")/../lib/swift-5.0/macosx"
 cp "$SWIFT_LIB"/libswift*.dylib $APP/Contents/Frameworks/x86_64/
+
+# Newer SDKs bind CoreMedia's C symbols to libswiftCoreMedia, which re-exports CoreMedia
+# only in macOS 10.14.4+. The bundled Swift 5.0 copy does not, so on 10.10 the C symbols
+# would be missing. Point the binary straight at the CoreMedia framework instead.
+install_name_tool -change @rpath/libswiftCoreMedia.dylib \
+  /System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia \
+  $APP/Contents/MacOS/ScreenLink
 
 cp Info.plist $APP/Contents/
 for f in $APP/Contents/Frameworks/x86_64/*.dylib; do codesign --force --sign - "$f"; done

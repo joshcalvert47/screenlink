@@ -4,9 +4,14 @@ enum IconState { case idle, receiving, sending }
 
 /// Drawn in code as a template image, so macOS recolors it for light and dark menu bars.
 func makeStatusIcon(_ state: IconState) -> NSImage {
-    let img = NSImage(size: NSSize(width: 20, height: 17), flipped: false) { _ in
-        NSColor.black.setStroke()
-        NSColor.black.setFill()
+    // lockFocus rather than the drawing-handler initializer: the lazy handler does not
+    // draw reliably in the macOS 10.10 status bar.
+    let img = NSImage(size: NSSize(width: 20, height: 17))
+    img.lockFocus()
+    defer { img.unlockFocus() }
+    NSGraphicsContext.current?.imageInterpolation = .high
+    NSColor.black.setStroke()
+    NSColor.black.setFill()
 
         // Monitor body: outline when idle, filled while receiving.
         let body = NSBezierPath(roundedRect: NSRect(x: 1.5, y: 5, width: 17, height: 11),
@@ -32,8 +37,6 @@ func makeStatusIcon(_ state: IconState) -> NSImage {
             arrow.lineJoinStyle = .round
             arrow.stroke()
         }
-        return true
-    }
     img.isTemplate = true
     return img
 }

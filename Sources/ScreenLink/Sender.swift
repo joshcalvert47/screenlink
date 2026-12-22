@@ -1,6 +1,7 @@
 import Cocoa
 import VideoToolbox
 import AVFoundation
+import CoreMedia
 import CoreGraphics
 import ImageIO
 
@@ -36,6 +37,8 @@ final class Sender {
     /// "Ethernet first" is a preference, not a cage: it is cleared when a connection pinned to
     /// the cable cannot be made, so the stream still starts over Wi-Fi instead of failing.
     private var pinnedToCable: Bool
+    /// True once the video connection was up, so a later drop retries instead of falling back.
+    private var everConnected = false
     private var videoConn: NWConnection?
     private var ctrlConn: NWConnection?
     private var display: CGVirtualDisplay?
@@ -102,6 +105,7 @@ final class Sender {
             guard let self = self, !self.stopped else { return }
             switch st {
             case .ready:
+                self.everConnected = true
                 self.updateLink(c)
                 log("sender: connected to \(self.peerName)")
                 self.sendAuth(on: c, ctrl: false)
@@ -123,7 +127,7 @@ final class Sender {
     /// connection pinned to it would then wait or fail forever. One unpinned attempt is made
     /// before anything is reported as unreachable.
     private func fallBackToAny(_ e: NWError) -> Bool {
-        guard pinnedToCable else { return false }
+        guard pinnedToCable, !everConnected else { return false }
         pinnedToCable = false
         log("sender: cable path unavailable (\(e.localizedDescription)) — trying any interface")
         openVideo()
@@ -307,7 +311,7 @@ final class Sender {
             self.pointerTimer?.invalidate()
             self.lastCursor = nil   // a new session gets the picture again
             self.lastCursorCheck = .distantPast
-            self.pointerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self.pointerTimer = scheduledTimer(every: 1.0 / 60.0, repeats: true) { [weak self] in
                 self?.sendPointer()
                 self?.sendCursor()
             }
@@ -383,7 +387,7 @@ final class Sender {
         onMain { [weak self] in
             guard let self = self else { return }
             self.pingTimer?.invalidate()
-            self.pingTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self.pingTimer = scheduledTimer(every: 1, repeats: true) { [weak self] in
                 guard let self = self, let c = self.ctrlConn else { return }
                 self.send(c, pingPacket(DispatchTime.now().uptimeNanoseconds))
             }
@@ -396,7 +400,7 @@ final class Sender {
     private func makeDisplayAndEncoder() -> Bool {
         let (w, h) = size
         // The private virtual-display API does not exist before macOS 11. On older systems
-        // (macOS 10.13 and 10.14) mirror the main display instead.
+        // (macOS 10.10–10.15) mirror the main display instead.
         if NSClassFromString("CGVirtualDisplay") == nil {
             display = nil
             displayID = CGMainDisplayID()
@@ -476,7 +480,8 @@ final class Sender {
         var s: VTCompressionSession?
         guard VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
                 codecType: kCMVideoCodecType_H264, encoderSpecification: nil, imageBufferAttributes: nil,
-                compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+                compressedDataAllocator: nil, outputCallback: encodeCallback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
                 compressionSessionOut: &s) == noErr, let session = s else { return false }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
@@ -522,13 +527,18 @@ final class Sender {
                 props = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
                 self.needKey = false
             }
+            // The block form of EncodeFrame needs macOS 10.11; the callback form (set up in
+            // setupEncoder) works from 10.8.
             VTCompressionSessionEncodeFrame(session, imageBuffer: buffer,
                 presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
-                duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] st, _, sb in
-                if st == noErr, let sb = sb { self?.q.async { self?.send(sb) } }
-            }
+                duration: .invalid, frameProperties: props,
+                sourceFrameRefcon: nil, infoFlagsOut: nil)
         }
         stream?.start()
+    }
+
+    fileprivate func handleEncoded(_ sb: CMSampleBuffer) {
+        q.async { [weak self] in self?.send(sb) }
     }
 
     private func send(_ sb: CMSampleBuffer) {
@@ -568,6 +578,13 @@ final class Sender {
         t.resume()
         statTimer = t
     }
+}
+
+/// VideoToolbox output callback. The refcon is the live Sender whose session produced the frame.
+private let encodeCallback: VTCompressionOutputCallback = { refcon, _, status, _, sb in
+    guard status == noErr, let sb = sb, let refcon = refcon else { return }
+    let sender = Unmanaged<Sender>.fromOpaque(refcon).takeUnretainedValue()
+    sender.handleEncoded(sb)
 }
 
 /// Display streams that have been asked to stop but are still delivering their last callback.

@@ -32,6 +32,24 @@ final class Log {
 
 func log(_ message: String) { Log.shared.add(message) }
 
+// MARK: Timers
+
+/// Block-based Timer needs macOS 10.12, so wrap the older target/action form.
+private final class TimerBox: NSObject {
+    let block: () -> Void
+    init(_ block: @escaping () -> Void) { self.block = block }
+    @objc func fire() { block() }
+}
+
+func scheduledTimer(every interval: TimeInterval, repeats: Bool,
+                    block: @escaping () -> Void) -> Timer {
+    let box = TimerBox(block)
+    let t = Timer(timeInterval: interval, target: box, selector: #selector(TimerBox.fire),
+                  userInfo: nil, repeats: repeats)
+    RunLoop.main.add(t, forMode: .common)
+    return t
+}
+
 // MARK: Machine
 
 /// "MacBookPro10,1" -> "MacBook Pro", so the menu can say "2880x1800 (MacBook Pro)".
@@ -150,11 +168,17 @@ enum LoginItem {
 
     private static func run(_ tool: String, _ args: [String]) {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: tool)
+        p.launchPath = tool
         p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
+        if let devNull = FileHandle(forWritingAtPath: "/dev/null") {
+            p.standardOutput = devNull
+            p.standardError = devNull
+        }
+        if #available(macOS 10.13, *) {
+            try? p.run()
+        } else {
+            p.launch()
+        }
         p.waitUntilExit()
     }
 }
