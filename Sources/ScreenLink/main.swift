@@ -28,9 +28,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var senders: [NWEndpoint: Sender] = [:]
     var targets: [NWEndpoint: SendTarget] = [:]
+    /// Endpoints that are currently streaming (not just connecting or reconnecting).
+    var streaming: Set<NWEndpoint> = []
     var stats: [NWEndpoint: StreamStats] = [:]
     var latency: [NWEndpoint: Double] = [:]
     var reconnectWork: [NWEndpoint: DispatchWorkItem] = [:]
+    var permissionTimer: Timer?
 
     var probeTimer: Timer?
     var statusText = "Idle"
@@ -95,10 +98,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.scanEthernet()
         }
         scanEthernet()
+
+        // Bring back the last receiver name so "Reconnect" is one click away.
+        lastName = UserDefaults.standard.string(forKey: "lastReceiverName") ?? ""
+        if let host = UserDefaults.standard.string(forKey: "lastReceiverHost"), !host.isEmpty {
+            lastEndpoint = .hostPort(host: NWEndpoint.Host(host), port: servicePort)
+        }
+
+        // Wake: put the MacBook's own screen mode back first, then reconnect at once.
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            BuiltInDisplay.remember()
+            log("app: going to sleep")
+        }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            log("app: woke from sleep")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                BuiltInDisplay.restoreIfNeeded()
+                self?.restartSendersAfterWake()
+            }
+        }
+
+        // Opened by the login agent: start the receiver without any click.
+        if CommandLine.arguments.contains("--receiver") && receiver == nil {
+            DispatchQueue.main.async { [weak self] in self?.toggleReceiver() }
+        }
         log("app: started (model \(machineModelName()))")
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        permissionTimer?.invalidate()
         stopAllSending()
         receiver?.stop()
         power.release()
@@ -106,7 +135,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func registerDefaults() {
         UserDefaults.standard.register(defaults: [
-            "resolution": -1, "quality": 1, "hiDPI": true, "showStats": true,
+            "resolution": -1, "quality": 1, "hiDPI": true, "showMenuBarStats": false,
             "autoReconnect": true, "askBeforeAccept": true, "requirePairing": true,
             "lastThroughput": 0.0, "approvedSenders": [], "pointerScale": 0.0,
             "ethernetFirst": true,
@@ -115,7 +144,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         resolutionIndex = d.integer(forKey: "resolution")
         qualityIndex = d.integer(forKey: "quality")
         hiDPI = d.bool(forKey: "hiDPI")
-        showStats = d.bool(forKey: "showStats")
+        showStats = d.bool(forKey: "showMenuBarStats")
         autoReconnect = d.bool(forKey: "autoReconnect")
         askBeforeAccept = d.bool(forKey: "askBeforeAccept")
         requirePairing = d.bool(forKey: "requirePairing")
@@ -129,7 +158,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         d.set(resolutionIndex, forKey: "resolution")
         d.set(qualityIndex, forKey: "quality")
         d.set(hiDPI, forKey: "hiDPI")
-        d.set(showStats, forKey: "showStats")
+        d.set(showStats, forKey: "showMenuBarStats")
         d.set(autoReconnect, forKey: "autoReconnect")
         d.set(askBeforeAccept, forKey: "askBeforeAccept")
         d.set(requirePairing, forKey: "requirePairing")
@@ -192,101 +221,55 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        menu.addItem(mi(statusText, nil))
-        if let lat = latencyText, !targets.isEmpty { menu.addItem(mi("Round trip: \(lat)", nil)) }
-        if congested { menu.addItem(mi(congestionAdvice, nil)) }
+        // One short status line. Extra detail stays out of the top level.
+        let headline: String
+        if targets.isEmpty {
+            headline = statusText
+        } else if let ep = streaming.first {
+            headline = "Sending to \(targets[ep]?.name ?? currentSendName())"
+        } else {
+            headline = statusText
+        }
+        menu.addItem(mi(headline, nil))
+        if congested { menu.addItem(mi("Network is slow — lower the quality", nil)) }
         menu.addItem(.separator())
 
-        // Receive: the one action, with its pairing options one level down
-        menu.addItem(mi(receiver == nil ? "Start Receiver (fullscreen)" : "Stop Receiver", #selector(toggleReceiver)))
-        if receiver != nil { menu.addItem(receiverItem()) }
+        // Receiver: one switch. Its options live one level down.
+        menu.addItem(mi(receiver == nil ? "Start Receiver" : "Stop Receiver", #selector(toggleReceiver)))
+        if receiver != nil {
+            menu.addItem(mi("Pairing Code: \(requirePairing ? pairingCode : "Off")", #selector(copyCode)))
+            menu.addItem(submenu("Receiver Options", receiverItem()))
+        }
         menu.addItem(.separator())
 
-        // Send to (Bonjour, plus whatever answered on the cable)
-        menu.addItem(mi(targets.isEmpty ? "Send to:" : "Sending to \(currentSendName()):", nil))
+        // Send: one line per Mac, then manual entry.
+        menu.addItem(mi("Send to", nil))
+        if targets.isEmpty && !lastName.isEmpty {
+            menu.addItem(mi("Reconnect to \(lastName)", #selector(reconnectLast)))
+        }
         let listed = peers + lanPeers
-        if listed.isEmpty { menu.addItem(mi("   No receivers found", nil)) }
+        if listed.isEmpty {
+            menu.addItem(mi("No Macs Found", nil))
+        }
         for p in listed {
             let active = targets[p.endpoint] != nil
-            let mark = active ? "✓" : (p.online == nil ? "…" : (p.online! ? "●" : "✕"))
-            let size = p.info.map { " (\($0.sizeText))" } ?? ""
-            // A Mac that answered on the cable just now is worth a try even when the TCP probe
-            // could not reach it: the connection itself reports what went wrong.
             let onCable = lanPeers.contains(where: { $0.endpoint == p.endpoint })
-            let cable = onCable ? " · Ethernet" : ""
-            let suffix = (p.online == false && !active) ? " — unreachable" : ""
-            menu.addItem(mi("   \(mark) \(p.name)\(size)\(cable)\(suffix)",
-                            #selector(togglePeer(_:)), enabled: p.online != false || onCable,
-                            rep: p.endpoint))
+            let item = mi(p.name, #selector(togglePeer(_:)),
+                          enabled: p.online != false || onCable, rep: p.endpoint)
+            item.state = active ? .on : .off
+            menu.addItem(item)
         }
-        menu.addItem(mi("   Send to IP address…", #selector(sendToIP)))
-        if !targets.isEmpty || lastEndpoint != nil {
-            menu.addItem(mi("   Pairing code for “\(currentSendName())”…", #selector(enterPairingCode)))
-        }
+        menu.addItem(mi("Send to IP Address…", #selector(sendToIP)))
         if !targets.isEmpty {
-            menu.addItem(.separator())
+            if lastEndpoint != nil {
+                menu.addItem(mi("Enter Pairing Code…", #selector(enterPairingCode)))
+            }
             menu.addItem(mi("Stop Sending", #selector(stopSending)))
         }
         menu.addItem(.separator())
 
-        // Picture: what the stream looks like, with the current choice in each title
-        let info = primaryInfo()
-        let resMenu = NSMenu()
-        if let info = info, info.known {
-            resMenu.addItem(mi("Native: \(info.title)", #selector(setResolution(_:)),
-                               checked: resolutionIndex == -1, rep: -1))
-        } else {
-            resMenu.addItem(mi("Native (receiver's size)", #selector(setResolution(_:)),
-                               checked: resolutionIndex == -1, rep: -1))
-        }
-        let auto = autoSize(for: info)
-        resMenu.addItem(mi("Auto: best for current speed → \(auto.0)x\(auto.1)", #selector(setResolution(_:)),
-                           checked: resolutionIndex == -2, rep: -2))
-        resMenu.addItem(.separator())
-        for (i, r) in resolutions.enumerated() {
-            resMenu.addItem(mi("\(r.0)x\(r.1)" + letterboxNote(r, info), #selector(setResolution(_:)),
-                               checked: i == resolutionIndex, rep: i))
-        }
-        if let note = bandwidthNote(for: info) {
-            resMenu.addItem(.separator())
-            resMenu.addItem(mi(note, nil))
-        }
-        menu.addItem(submenu(resolutionTitle, resMenu))
-
-        let qMenu = NSMenu()
-        for (i, q) in qualities.enumerated() {
-            qMenu.addItem(mi(q.0, #selector(setQuality(_:)), checked: i == qualityIndex, rep: i))
-        }
-        if congested {
-            qMenu.addItem(.separator())
-            qMenu.addItem(mi("⚠︎ Network can't keep up — try " + congestionSuggestion, nil))
-        }
-        menu.addItem(submenu(qualityTitle, qMenu))
-
-        menu.addItem(mi("HiDPI (sharper text; needs a fast link)", #selector(toggleHiDPI), checked: hiDPI))
-
-        // Pointer size (the receiver draws it; applies to the streaming picture)
-        let pointerMenu = NSMenu()
-        let scales: [(String, Double)] = [("Auto (match the shared Mac)", 0), ("50%", 0.5), ("75%", 0.75),
-                                          ("100%", 1), ("150%", 1.5), ("200%", 2), ("300%", 3)]
-        for (title, value) in scales {
-            pointerMenu.addItem(mi(title, #selector(setPointerScale(_:)),
-                                   checked: abs(pointerScale - value) < 0.001, rep: value))
-        }
-        menu.addItem(submenu("Pointer: \(pointerScaleTitle)", pointerMenu))
-        menu.addItem(.separator())
-
-        // Connection: how the two Macs reach each other
-        menu.addItem(mi(ethernetModeTitle, #selector(toggleEthernetFirst), checked: ethernetFirst))
-        menu.addItem(mi("Reconnect automatically", #selector(toggleReconnect), checked: autoReconnect))
-        menu.addItem(.separator())
-
-        // This app
-        menu.addItem(mi("Show stats in menu bar", #selector(toggleStats), checked: showStats))
-        menu.addItem(mi("Launch at login", #selector(toggleLoginItem), checked: LoginItem.isEnabled))
-        menu.addItem(mi("⌥⌘S starts or stops sending", nil))
-        menu.addItem(mi("Export Diagnostics…", #selector(exportDiagnostics)))
-        menu.addItem(.separator())
+        // Everything else is under one Settings submenu.
+        menu.addItem(submenu("Settings", settingsMenu()))
         menu.addItem(NSMenuItem(title: "Quit ScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
@@ -297,23 +280,73 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return i
     }
 
-    /// The receiver's pairing options, one level down so the top of the menu stays short.
-    private func receiverItem() -> NSMenuItem {
+    /// All stream, pointer, connection and app options in one place.
+    private func settingsMenu() -> NSMenu {
         let m = NSMenu()
-        let code = requirePairing ? pairingCode : "not required"
-        m.addItem(mi("Pairing code: \(code) — click to copy", #selector(copyCode)))
-        m.addItem(mi("New pairing code", #selector(newCode)))
+        let info = primaryInfo()
+
+        // Resolution
+        let resMenu = NSMenu()
+        if let info = info, info.known {
+            resMenu.addItem(mi("Native (\(info.title))", #selector(setResolution(_:)),
+                               checked: resolutionIndex == -1, rep: -1))
+        } else {
+            resMenu.addItem(mi("Native (Receiver Size)", #selector(setResolution(_:)),
+                               checked: resolutionIndex == -1, rep: -1))
+        }
+        let auto = autoSize(for: info)
+        resMenu.addItem(mi("Auto (\(auto.0)x\(auto.1))", #selector(setResolution(_:)),
+                           checked: resolutionIndex == -2, rep: -2))
+        resMenu.addItem(.separator())
+        for (i, r) in resolutions.enumerated() {
+            resMenu.addItem(mi("\(r.0)x\(r.1)", #selector(setResolution(_:)),
+                               checked: i == resolutionIndex, rep: i))
+        }
+        m.addItem(submenu(resolutionTitle, resMenu))
+
+        // Quality
+        let qMenu = NSMenu()
+        for (i, q) in qualities.enumerated() {
+            qMenu.addItem(mi(q.0, #selector(setQuality(_:)), checked: i == qualityIndex, rep: i))
+        }
+        m.addItem(submenu(qualityTitle, qMenu))
+
+        m.addItem(mi("HiDPI", #selector(toggleHiDPI), checked: hiDPI))
+
+        // Pointer size
+        let pointerMenu = NSMenu()
+        let scales: [(String, Double)] = [("Auto", 0), ("50%", 0.5), ("75%", 0.75),
+                                          ("100%", 1), ("150%", 1.5), ("200%", 2), ("300%", 3)]
+        for (title, value) in scales {
+            pointerMenu.addItem(mi(title, #selector(setPointerScale(_:)),
+                                   checked: abs(pointerScale - value) < 0.001, rep: value))
+        }
+        m.addItem(submenu("Pointer: \(pointerScaleTitle)", pointerMenu))
         m.addItem(.separator())
-        m.addItem(mi("Require pairing code", #selector(togglePairing), checked: requirePairing))
-        m.addItem(mi("Ask before accepting a Mac", #selector(toggleAsk), checked: askBeforeAccept))
-        m.addItem(mi("Forget approved Macs", #selector(forgetApproved)))
+
+        m.addItem(mi("Prefer Ethernet", #selector(toggleEthernetFirst), checked: ethernetFirst))
+        m.addItem(mi("Reconnect Automatically", #selector(toggleReconnect), checked: autoReconnect))
+        m.addItem(mi("Show Speed in Menu Bar", #selector(toggleStats), checked: showStats))
+        m.addItem(mi("Launch at Login", #selector(toggleLoginItem), checked: LoginItem.isEnabled))
+        m.addItem(.separator())
+        m.addItem(mi("Export Diagnostics…", #selector(exportDiagnostics)))
+        return m
+    }
+
+    /// The receiver's pairing options, one level down so the top of the menu stays short.
+    private func receiverItem() -> NSMenu {
+        let m = NSMenu()
+        m.addItem(mi("New Pairing Code", #selector(newCode)))
+        m.addItem(mi("Require Pairing Code", #selector(togglePairing), checked: requirePairing))
+        m.addItem(mi("Ask Before Accepting", #selector(toggleAsk), checked: askBeforeAccept))
+        m.addItem(mi("Forget Approved Macs", #selector(forgetApproved)))
         m.addItem(.separator())
         if let ip = cableAddress() {
-            m.addItem(mi("This Mac: \(ip.iface) \(ip.ipv4) — click to copy", #selector(copyAddress)))
+            m.addItem(mi("Copy This Mac's Address (\(ip.ipv4))", #selector(copyAddress)))
         } else {
-            m.addItem(mi("No IPv4 address — set the Ethernet service to DHCP", nil))
+            m.addItem(mi("No Network Address", nil))
         }
-        return submenu(requirePairing ? "Receiver — code \(pairingCode)" : "Receiver — no code", m)
+        return m
     }
 
     /// The resolution the menu should show as chosen, without opening the submenu.
@@ -474,19 +507,65 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         targets[endpoint] = SendTarget(endpoint: endpoint, name: name, info: info)
         lastEndpoint = endpoint
         lastName = name
+        saveLastReceiver()
+        // Best effort: if the receiver is asleep, ask it to wake before we connect.
+        if let host = hostOf(endpoint) {
+            DispatchQueue.global(qos: .utility).async { wakeOnLAN(host: host) }
+        }
         if let target = targets[endpoint] { launchSender(for: target) }
         updatePower()
         updateIcon()
     }
 
+    @objc func reconnectLast() {
+        let name = lastName
+        guard !name.isEmpty else { return }
+        // Prefer a receiver found right now, so a new cable address is used at once.
+        if let p = (peers + lanPeers).first(where: { $0.name == name && $0.online != false }) {
+            beginSend(to: p.endpoint, name: p.name, info: p.info)
+            return
+        }
+        if let ep = lastEndpoint {
+            let info = (peers + lanPeers).first(where: { $0.endpoint == ep })?.info
+            beginSend(to: ep, name: name, info: info)
+        } else {
+            statusText = "\(name) was not found — pick it from Send to"
+        }
+    }
+
+    private func hostOf(_ ep: NWEndpoint) -> String? {
+        guard case let .hostPort(host, _) = ep else { return nil }
+        return "\(host)"
+    }
+
+    private func saveLastReceiver() {
+        let d = UserDefaults.standard
+        d.set(lastName, forKey: "lastReceiverName")
+        d.set(hostOf(lastEndpoint ?? .hostPort(host: "", port: servicePort)) ?? "", forKey: "lastReceiverHost")
+    }
+
     private func launchSender(for target: SendTarget) {
-        stopSender(target.endpoint)
+        let ep = target.endpoint
+        // A setting change replaces the stream. Let the old Sender release its virtual
+        // display and capture stream first, or the new one collides with it and gets no frames.
+        if let old = senders[ep] {
+            old.stop()
+            senders[ep] = nil
+            stats[ep] = nil
+            latency[ep] = nil
+            streaming.remove(ep)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self, let t = self.targets[ep], self.senders[ep] == nil,
+                      self.reconnectWork[ep] == nil else { return }
+                self.launchSender(for: t)
+            }
+            return
+        }
         let info = target.info ?? (peers + lanPeers).first(where: { $0.endpoint == target.endpoint })?.info
         let (w, h) = targetSize(for: info)
         let scale = min(2.0, max(0.6, (Double(w * h) / 2_073_600.0).squareRoot()))
         let bitrate = Int(Double(qualities[qualityIndex].1) * scale)
         let code = codeFor(receiver: target.name)
-        let ep = target.endpoint
         let s = Sender(endpoint: ep, peerName: target.name, code: code, width: w, height: h,
                        bitrate: bitrate, hiDPI: hiDPI, useNative: resolutionIndex == -1,
                        ethernetFirst: ethernetFirst)
@@ -510,11 +589,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func senderStateChanged(_ ep: NWEndpoint, _ active: Bool, _ message: String) {
         if active {
             statusText = message
+            streaming.insert(ep)
             targets[ep]?.attempts = 0
             updatePower()
             updateIcon()
             return
         }
+        streaming.remove(ep)
         senders[ep] = nil
         stats[ep] = nil
         latency[ep] = nil
@@ -525,6 +606,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         statusText = message
         if message.contains("pairing code") { return }   // handled by authFailed()
+        if message.contains("Screen Recording") { waitForPermission(); return }
         scheduleReconnect(ep)
         updateIcon()
     }
@@ -598,16 +680,56 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard autoReconnect, reconnectWork[ep] == nil, var target = targets[ep] else { return }
         target.attempts += 1
         targets[ep] = target
-        statusText = "Waiting for connection to \(target.name)…"
+        let tries = target.attempts
+        statusText = tries < 3 ? "Reconnecting to \(target.name)…" : "Waiting for \(target.name)…"
         senders[ep] = nil
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.reconnectWork[ep] = nil
             guard let t = self.targets[ep] else { return }
+            // A replug can give the receiver a new address. Find it again by name.
+            if let p = (self.peers + self.lanPeers).first(where: { $0.name == t.name && $0.endpoint != t.endpoint }) {
+                self.targets.removeValue(forKey: t.endpoint)
+                let moved = SendTarget(endpoint: p.endpoint, name: t.name, info: p.info ?? t.info,
+                                       attempts: t.attempts, authRetries: t.authRetries)
+                self.targets[p.endpoint] = moved
+                self.lastEndpoint = p.endpoint
+                self.saveLastReceiver()
+                log("sender: \(t.name) is now at \(p.endpoint.debugDescription) — reconnecting there")
+                self.launchSender(for: moved)
+                return
+            }
             self.launchSender(for: t)
         }
         reconnectWork[ep] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// The user is granting Screen Recording permission. Start sending on its own once it is on.
+    private func waitForPermission() {
+        guard probeTimer != nil, permissionTimer == nil else { return }
+        permissionTimer = scheduledTimer(every: 1, repeats: true) { [weak self] in
+            guard let self = self else { return }
+            if #available(macOS 10.15, *), CGPreflightScreenCaptureAccess() {
+                self.permissionTimer?.invalidate(); self.permissionTimer = nil
+                log("app: Screen Recording permission granted — starting again")
+                self.restartSenders()
+            }
+        }
+    }
+
+    /// After sleep: restore the screen first, then make every stream reconnect without delay.
+    private func restartSendersAfterWake() {
+        guard !targets.isEmpty else { return }
+        statusText = "Woke from sleep — reconnecting…"
+        for (ep, target) in targets {
+            var t = target
+            t.attempts = 0
+            t.authRetries = 0
+            targets[ep] = t
+            launchSender(for: t)
+        }
+        updateIcon()
     }
 
     private func stopSender(_ ep: NWEndpoint) {
@@ -617,6 +739,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         senders[ep] = nil
         stats[ep] = nil
         latency[ep] = nil
+        streaming.remove(ep)
     }
 
     private func stopTarget(_ ep: NWEndpoint) {
@@ -634,6 +757,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         targets.removeAll()
         stats.removeAll()
         latency.removeAll()
+        streaming.removeAll()
         congestionStreak = 0
         statusText = "Idle"
         updatePower()

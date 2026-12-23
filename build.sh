@@ -32,7 +32,11 @@ install_name_tool -change @rpath/libswiftCoreMedia.dylib \
 
 cp Info.plist $APP/Contents/
 for f in $APP/Contents/Frameworks/x86_64/*.dylib; do codesign --force --sign - "$f"; done
-codesign --force --deep --sign - $APP
+# A fixed designated requirement keeps the Screen Recording permission across rebuilds.
+# Without it the requirement is tied to the binary hash, so each build looks like a new app
+# and macOS blocks capture.
+printf 'designated => identifier "com.example.screenlink"\n' > build/requirements.txt
+codesign --force --sign - --requirements build/requirements.txt $APP
 lipo -info $APP/Contents/MacOS/ScreenLink
 for A in arm64 x86_64; do
   echo "$A:"

@@ -15,12 +15,29 @@ final class Log {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
     }()
 
+    private let fileURL: URL = {
+        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir ?? URL(fileURLWithPath: "/tmp"),
+                                                 withIntermediateDirectories: true)
+        return (dir ?? URL(fileURLWithPath: "/tmp")).appendingPathComponent("ScreenLink.log")
+    }()
+
     func add(_ message: String) {
         let line = "[\(formatter.string(from: Date()))] \(message)"
         lock.lock()
         lines.append(line)
         if lines.count > 4000 { lines.removeFirst(lines.count - 4000) }
         lock.unlock()
+        if let data = (line + "\n").data(using: .utf8) {
+            if let h = try? FileHandle(forWritingTo: fileURL) {
+                h.seekToEndOfFile()
+                h.write(data)
+                h.closeFile()
+            } else {
+                try? data.write(to: fileURL)
+            }
+        }
         NSLog("%@", line)
     }
 
@@ -137,6 +154,60 @@ final class PowerAssertion {
     }
 }
 
+// MARK: Wake a sleeping receiver
+
+/// Sends a Wake-on-LAN magic packet to a receiver that was seen before. The MAC address is
+/// read from this Mac's ARP table. Best effort: some links and switches drop broadcast packets.
+func wakeOnLAN(host: String) {
+    guard let mac = arpMAC(for: host) else {
+        log("wake: no MAC address for \(host) in the ARP table — skipped")
+        return
+    }
+    var pkt = Data(repeating: 0xFF, count: 6)
+    for _ in 0..<16 { pkt.append(contentsOf: mac) }
+    let targets = host.hasPrefix("169.254.") ? ["255.255.255.255", "169.254.255.255"] : ["255.255.255.255"]
+    let fd = socket(AF_INET, SOCK_DGRAM, 0)
+    guard fd >= 0 else { return }
+    defer { close(fd) }
+    var on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
+    for addr in targets {
+        var sa = sockaddr_in()
+        sa.sin_family = sa_family_t(AF_INET)
+        sa.sin_port = UInt16(9).bigEndian
+        inet_pton(AF_INET, addr, &sa.sin_addr)
+        _ = pkt.withUnsafeBytes { raw in
+            withUnsafePointer(to: &sa) { p in
+                sendto(fd, raw.baseAddress, pkt.count, 0,
+                       UnsafePointer<sockaddr>(OpaquePointer(p)), socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+    log("wake: sent a wake packet to \(host)")
+}
+
+private func arpMAC(for host: String) -> [UInt8]? {
+    let p = Process()
+    p.launchPath = "/usr/sbin/arp"
+    p.arguments = ["-n", host]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    if #available(macOS 10.13, *) {
+        try? p.run()
+    } else {
+        p.launch()
+    }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard let text = String(data: data, encoding: .utf8), let range = text.range(of: " at ") else { return nil }
+    let after = text[range.upperBound...].prefix(17)
+    let parts = after.split(separator: ":")
+    guard parts.count == 6 else { return nil }
+    let bytes = parts.compactMap { UInt8($0, radix: 16) }
+    return bytes.count == 6 ? bytes : nil
+}
+
 // MARK: Launch at login (LaunchAgent; the SMAppService API needs macOS 13)
 
 enum LoginItem {
@@ -152,7 +223,8 @@ enum LoginItem {
         let fm = FileManager.default
         if enabled {
             let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
-            let plist: [String: Any] = ["Label": label, "ProgramArguments": [exe], "RunAtLoad": true]
+            // `--receiver` makes the receiver start by itself when the app opens at login.
+            let plist: [String: Any] = ["Label": label, "ProgramArguments": [exe, "--receiver"], "RunAtLoad": true]
             let dir = (path as NSString).deletingLastPathComponent
             try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
             if (plist as NSDictionary).write(toFile: path, atomically: true) {

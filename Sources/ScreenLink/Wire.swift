@@ -16,6 +16,7 @@ enum Pkt {
     static let auth: UInt8 = 13        // sender -> receiver (JSON: code, name, ctrl)
     static let authResult: UInt8 = 14  // receiver -> sender (1 byte: 1 = accepted)
     static let cursor: UInt8 = 15      // sender -> receiver (PNG of the real cursor + hot spot)
+    static let bye: UInt8 = 16         // sender -> receiver (stream stopped, reset to waiting)
 }
 
 /// `ethernetFirst` keeps the stream on an Ethernet port — a dock's Ethernet or a USB adapter —
@@ -58,11 +59,12 @@ func wiredSourceAddress() -> String? {
     localIPv4s().first { $0.wired }?.ipv4
 }
 
-/// What 60 fps of screen content costs at a given size: about 0.1 bit per pixel per frame.
-/// A cable has the headroom, so this is what the encoder is allowed when the stream is
-/// wired — below it the rate control drops frames to stay inside a Wi-Fi sized budget.
+/// What 60 fps of screen content costs at a given size: about 0.40 bit per pixel per frame
+/// (88 Mbps at 2560x1440). A direct cable has the headroom, so this is what the encoder is
+/// allowed when the stream is wired. H.264 needs this much to keep small text sharp and
+/// moving video clean; a smaller budget blurs both.
 func bitrateFor60fps(_ w: Int, _ h: Int) -> Int {
-    min(50_000_000, max(8_000_000, Int(Double(w * h) * 60 * 0.10)))
+    min(140_000_000, max(12_000_000, Int(Double(w * h) * 60 * 0.40)))
 }
 
 func packet(_ type: UInt8, _ payload: Data) -> Data {
@@ -82,6 +84,7 @@ struct PeerInfo: Equatable {
     var h: Int = 0
     var scale: Double = 1
     var hz: Int = 60
+    var build: String = ""
 
     var sizeText: String { "\(w)x\(h)" }
     var known: Bool { w > 0 && h > 0 }
@@ -110,15 +113,20 @@ struct PeerInfo: Equatable {
 
 func helloPacket(_ i: PeerInfo) -> Data {
     let o: [String: Any] = ["name": i.name, "model": i.model, "w": i.w, "h": i.h,
-                            "scale": i.scale, "hz": i.hz]
+                            "scale": i.scale, "hz": i.hz, "build": appBuild]
     return packet(Pkt.hello, (try? JSONSerialization.data(withJSONObject: o)) ?? Data())
 }
+
+/// Changes whenever the receiver side changes, so the sender log shows which build is on
+/// the other Mac.
+let appBuild = "9"
 
 func parseHello(_ d: Data) -> PeerInfo? {
     guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
           let w = o["w"] as? Int, let h = o["h"] as? Int, w > 0, h > 0 else { return nil }
     return PeerInfo(name: o["name"] as? String ?? "", model: o["model"] as? String ?? "",
-                    w: w, h: h, scale: o["scale"] as? Double ?? 1, hz: o["hz"] as? Int ?? 60)
+                    w: w, h: h, scale: o["scale"] as? Double ?? 1, hz: o["hz"] as? Int ?? 60,
+                    build: o["build"] as? String ?? "old")
 }
 
 // DNS-SD TXT record: length-prefixed key=value strings.

@@ -50,7 +50,8 @@ final class PointerOverlayView: NSView {
             } else {
                 drawArrow(at: tip, scale: scale)
             }
-        } else if let text = idleText, !text.isEmpty {
+        }
+        if let text = idleText, !text.isEmpty {
             drawBanner(text)
         }
     }
@@ -133,12 +134,42 @@ final class Receiver {
     private var pps: Data?
     private var fmt: CMVideoFormatDescription?
     private var screenObserver: NSObjectProtocol?
+    private var decodeObserver: NSObjectProtocol?
+    /// Monotonic presentation timestamps. AVSampleBufferDisplayLayer on macOS 10.10 can
+    /// refuse a sample that has no timing info at all and leave the screen black.
+    private var frameCounter: Int64 = 0
+    /// Frames waiting for the display layer, and the queue that feeds it the way
+    /// AVSampleBufferDisplayLayer expects: only while it is ready for more data. Feeding it
+    /// faster makes the layer freeze after one or two frames (known on older macOS).
+    private let mediaDataQueue = DispatchQueue(label: "screenlink.receiver.feed")
+    // Feed state. Touched on `mediaDataQueue` only, so a reset is always ordered before the
+    // frames of a new connection and never races with the layer's ready callback.
+    private var pendingFrames: [CMSampleBuffer] = []
+    private var requestingMediaData = false
+    private var needVideoKey = true
+    /// Set when the queue overflowed: flush the layer before the next key frame.
+    private var needFlush = false
+    private var framesEnqueued = 0
     private let responder = DiscoveryResponder()
     /// Macs allowed once during this run, so a sender that reconnects after a drop does not
     /// get asked again.
     private var sessionApproved = Set<String>()
+    /// The real iMac pointer is hidden while it sits over the video, so only the sender's
+    /// pointer is seen. ⌘K brings the real one back and hides it again.
+    private var cursorTimer: Timer?
+    private var keyMonitor: Any?
+    private var localCursorHidden = false
+    private var keepLocalCursor = false
+    /// Main-thread copy of whether video is on screen (the socket state lives on `q`).
+    private var streamingOnScreen = false
+    /// Last time any packet arrived. A silent connection is a pulled cable or a sleeping Mac.
+    private var lastPacket = Date()
+    private var watchdog: DispatchSourceTimer?
+    private var stopped = false
+    private var hintWork: DispatchWorkItem?
 
-    let layer = AVSampleBufferDisplayLayer()
+    private(set) var layer = AVSampleBufferDisplayLayer()
+    private var videoView: NSView?
     let overlay = PointerOverlayView()
     var window: NSWindow?
 
@@ -152,18 +183,83 @@ final class Receiver {
     // MARK: Start / stop
 
     func start() throws {
+        stopped = false
         buildWindow()
         info = currentInfo()
         log("receiver: native size \(info.sizeText) (\(info.model)), \(info.hz) Hz, code \(code.isEmpty ? "off" : code)")
 
-        // The listener is open on every port even for "Ethernet first": requiring a wired port
-        // type leaves a USB adapter that Network.framework does not call Ethernet unbound, and
-        // then this Mac is discovered on the cable but refuses every connection. The cable is
-        // enforced per connection instead, on the address it arrived on.
-        let l = try NWListener(using: tcpParams(), on: servicePort)
-        applyService(l)
-        l.stateUpdateHandler = { [weak self] st in
+        makeListener()
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in
+            guard let self = self, !self.stopped else { return }
+            guard self.videoConn != nil || self.ctrlConn != nil else { return }
+            if Date().timeIntervalSince(self.lastPacket) > 4 {
+                log("receiver: sender silent for 4 s — closing the dead connection")
+                if let c = self.videoConn {
+                    self.videoConn?.cancel()
+                    self.connectionClosed(c)
+                }
+                self.ctrlConn?.cancel(); self.ctrlConn = nil
+                self.lastPacket = Date()
+            }
+        }
+        t.resume()
+        watchdog = t
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main) { [weak self] _ in self?.screenChanged() }
+        decodeObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("AVSampleBufferDisplayLayerFailedToDecodeNotification"),
+            object: nil, queue: nil) { [weak self] note in
+            let err = note.userInfo?["AVSampleBufferDisplayLayerFailedToDecodeNotificationErrorKey"]
+            log("receiver: video decoder failed — \(err ?? "unknown")")
             guard let self = self else { return }
+            self.q.async {
+                self.resetFeed()
+                self.requestKeyframe()
+            }
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.cursorTimer?.invalidate()
+            self.cursorTimer = scheduledTimer(every: 0.12, repeats: true) { [weak self] in
+                self?.updateLocalCursor()
+            }
+            self.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self = self else { return event }
+                let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                if mods == .command && event.charactersIgnoringModifiers?.lowercased() == "k" {
+                    self.keepLocalCursor.toggle()
+                    log(self.keepLocalCursor ? "receiver: real cursor shown (⌘K)"
+                                             : "receiver: real cursor hidden (⌘K)")
+                    self.updateLocalCursor()
+                    return nil
+                }
+                return event
+            }
+        }
+    }
+
+    /// The listener is open on every port even for "Ethernet first": requiring a wired port
+    /// type leaves a USB adapter that Network.framework does not call Ethernet unbound, and
+    /// then this Mac is discovered on the cable but refuses every connection. The cable is
+    /// enforced per connection instead, on the address it arrived on.
+    private func makeListener() {
+        guard !stopped, listener == nil else { return }
+        let l: NWListener
+        do {
+            l = try NWListener(using: tcpParams(), on: servicePort)
+        } catch {
+            log("receiver: could not open listener (\(error.localizedDescription)) — retrying")
+            retryListener()
+            return
+        }
+        applyService(l)
+        l.stateUpdateHandler = { [weak self, weak l] st in
+            guard let self = self, let l = l, self.listener === l else { return }
             switch st {
             case .ready:
                 log("receiver: listening on \(servicePort.rawValue)")
@@ -175,7 +271,10 @@ final class Receiver {
                 log("receiver: cannot listen — \(e.localizedDescription)")
             case .failed(let e):
                 self.responder.stop()
-                log("receiver: listener failed — \(e.localizedDescription)")
+                log("receiver: listener failed — \(e.localizedDescription) — reopening it")
+                self.listener = nil
+                l.cancel()
+                self.retryListener()
             default:
                 break
             }
@@ -191,6 +290,7 @@ final class Receiver {
                         c.cancel()
                         return
                     }
+                    self.lastPacket = Date()
                     self.sendHello(to: c)
                 case .failed, .cancelled:
                     self.connectionClosed(c)
@@ -198,19 +298,33 @@ final class Receiver {
                     break
                 }
             }
+            // A fresh connection means the sender is back. Do not let an old one time out the watchdog.
+            self.lastPacket = Date()
             c.start(queue: self.q)
             self.readLoop(c)
         }
         l.start(queue: q)
         listener = l
+    }
 
-        screenObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main) { [weak self] _ in self?.screenChanged() }
+    /// A cable replug can kill the old listener. Open a new one without touching the window,
+    /// so the receiver never needs a restart.
+    private func retryListener() {
+        q.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, !self.stopped else { return }
+            self.makeListener()
+        }
     }
 
     func stop() {
+        stopped = true
+        watchdog?.cancel(); watchdog = nil
+        hintWork?.cancel(); hintWork = nil
         if let o = screenObserver { NotificationCenter.default.removeObserver(o); screenObserver = nil }
+        if let o = decodeObserver { NotificationCenter.default.removeObserver(o); decodeObserver = nil }
+        cursorTimer?.invalidate(); cursorTimer = nil
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+        DispatchQueue.main.async { [weak self] in self?.showLocalCursor() }
         responder.stop()
         listener?.cancel(); listener = nil
         videoConn?.cancel(); videoConn = nil
@@ -251,12 +365,16 @@ final class Receiver {
     // MARK: Window
 
     private func buildWindow() {
-        layer.videoGravity = .resizeAspect
-        layer.backgroundColor = NSColor.black.cgColor
+        let fresh = AVSampleBufferDisplayLayer()
+        fresh.videoGravity = .resizeAspect
+        fresh.backgroundColor = NSColor.black.cgColor
+        fresh.isHidden = true
+        layer = fresh
 
-        let videoView = NSView()
-        videoView.wantsLayer = true
-        videoView.layer = layer
+        let vv = NSView()
+        vv.wantsLayer = true
+        vv.layer = fresh
+        videoView = vv
 
         overlay.wantsLayer = true
         overlay.autoresizingMask = [.width, .height]
@@ -264,10 +382,10 @@ final class Receiver {
 
         let root = NSView()
         root.wantsLayer = true
-        root.addSubview(videoView)
+        root.addSubview(vv)
         root.addSubview(overlay)
-        videoView.frame = root.bounds
-        videoView.autoresizingMask = [.width, .height]
+        vv.frame = root.bounds
+        vv.autoresizingMask = [.width, .height]
         overlay.frame = root.bounds
 
         let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
@@ -334,6 +452,7 @@ final class Receiver {
             guard len > 0, len < 50_000_000 else { return }
             c.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] p, _, _, err in
                 guard let self = self, err == nil, let p = p, p.count == len else { return }
+                self.lastPacket = Date()
                 self.handle(c, b[0], Data(p))
                 self.readLoop(c)
             }
@@ -373,6 +492,13 @@ final class Receiver {
             }
         case Pkt.ping:
             send(c, packet(Pkt.pong, payload))
+        case Pkt.bye:
+            // The sender stopped the stream on purpose. Reset now.
+            if c === videoConn || c === ctrlConn {
+                log("receiver: sender closed the stream — resetting")
+                connectionClosed(c)
+                c.cancel()
+            }
         case Pkt.sps, Pkt.pps, Pkt.frame:
             guard c === videoConn, videoAuthorized else { return }
             handleVideo(type, payload)
@@ -393,14 +519,16 @@ final class Receiver {
                     let ptrs = [sb.bindMemory(to: UInt8.self).baseAddress!,
                                 pb.bindMemory(to: UInt8.self).baseAddress!]
                     var f: CMVideoFormatDescription?
-                    CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2,
+                    let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2,
                         parameterSetPointers: ptrs, parameterSetSizes: [sps.count, pps.count],
                         nalUnitHeaderLength: 4, formatDescriptionOut: &f)
+                    log("receiver: format status \(status) sps \(sps.count) pps \(pps.count)")
                     if let f = f {
                         fmt = f
                         let dims = CMVideoFormatDescriptionGetDimensions(f)
                         let size = CGSize(width: CGFloat(dims.width), height: CGFloat(dims.height))
                         DispatchQueue.main.async { [weak self] in self?.overlay.videoSize = size }
+                        log("receiver: video format \(dims.width)x\(dims.height) from \(sps.count)+\(pps.count) byte parameter sets")
                     }
                 }
             }
@@ -408,29 +536,158 @@ final class Receiver {
             guard let fmt = fmt else { return }
             let n = payload.count
             var bb: CMBlockBuffer?
-            guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: n,
-                    blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: n,
-                    flags: 0, blockBufferOut: &bb) == noErr, let block = bb else { return }
+            guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: n,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: n,
+                    flags: 0, blockBufferOut: &bb) == noErr, let block = bb,
+                  CMBlockBufferAssureBlockMemory(block) == noErr else { return }
             _ = payload.withUnsafeBytes {
                 CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
                                               offsetIntoDestination: 0, dataLength: n)
             }
+            frameCounter &+= 1
+            // C functions and constants only: the Swift `CMTime(...)` initializer lives in the
+            // new SDK overlay, which macOS 10.10 does not have.
+            var timing = CMSampleTimingInfo(duration: CMTimeMake(value: 1, timescale: 60),
+                                            presentationTimeStamp: CMTimeMake(value: frameCounter, timescale: 60),
+                                            decodeTimeStamp: CMTime.invalid)
             var sbuf: CMSampleBuffer?
-            guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: fmt,
-                    sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+            let made = withUnsafePointer(to: &timing) { t in
+                CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: fmt,
+                    sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: t,
                     sampleSizeEntryCount: 0, sampleSizeArray: nil,
-                    sampleBufferOut: &sbuf) == noErr, let sample = sbuf else { return }
+                    sampleBufferOut: &sbuf)
+            }
+            guard made == noErr, let sample = sbuf else { return }
             if let a = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary] {
                 a.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
             }
-            if layer.status == .failed { layer.flush(); requestKeyframe() }
+            enqueueFrame(sample)
+        }
+    }
+
+    /// Throws away queued frames and flushes the layer. Runs on `q`; the layer work is put
+    /// on `mediaDataQueue` so it is ordered with the ready callback and never runs beside it.
+    private func resetFeed() {
+        mediaDataQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingFrames.removeAll()
+            self.requestingMediaData = false
+            self.needVideoKey = true
+            self.needFlush = false
+            self.layer.stopRequestingMediaData()
+            self.layer.flush()
+        }
+    }
+
+    /// Queues a frame for the display layer. Never call into the display layer on the
+    /// network queue: on Yosemite these calls can wait for the window server and stop the
+    /// socket from being read.
+    private func enqueueFrame(_ sample: CMSampleBuffer) {
+        mediaDataQueue.async { [weak self] in self?.appendFrame(sample) }
+    }
+
+    /// Runs on `mediaDataQueue`.
+    private func appendFrame(_ sample: CMSampleBuffer) {
+        let atts = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        let notSync = (atts?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        var askKey = false
+        if pendingFrames.count >= 3 {
+            // Too far behind, or the receiver's decoder is slower than the stream. A small
+            // cap keeps the wait short while a window is dragged. Never drop single frames
+            // inside the coded sequence: the decoder then uses the wrong picture as its
+            // reference and the image breaks into blocks while moving. Throw the sequence
+            // away, flush the layer, and start clean on the next key frame.
+            pendingFrames.removeAll()
+            needVideoKey = true
+            needFlush = true
+            askKey = true
+        }
+        if needVideoKey {
+            if notSync {
+                if askKey { requestKeyframe() }
+                return   // wait for the key frame after a flush
+            }
+            needVideoKey = false
+        }
+        pendingFrames.append(sample)
+        if askKey { requestKeyframe() }
+        if !requestingMediaData {
+            requestingMediaData = true
+            layer.requestMediaDataWhenReady(on: mediaDataQueue) { [weak self] in
+                self?.pumpFrames()
+            }
+        }
+    }
+
+    /// Runs on `mediaDataQueue` while the layer is ready for more data.
+    private func pumpFrames() {
+        while true {
+            if layer.status == .failed {
+                log("receiver: layer failed (\(layer.error?.localizedDescription ?? "no error")) — flushing and asking for a key frame")
+                pendingFrames.removeAll()
+                needVideoKey = true
+                needFlush = false
+                requestingMediaData = false
+                layer.stopRequestingMediaData()
+                layer.flush()
+                requestKeyframe()
+                return
+            }
+            guard layer.isReadyForMoreMediaData else { return }
+            if pendingFrames.isEmpty {
+                requestingMediaData = false
+                layer.stopRequestingMediaData()
+                return
+            }
+            let flush = needFlush
+            needFlush = false
+            let sample = pendingFrames.removeFirst()
+            if flush {
+                log("receiver: behind the stream — flushed, restarting on a key frame")
+                layer.flush()
+            }
             layer.enqueue(sample)
+            if framesEnqueued < 3 {
+                framesEnqueued += 1
+                log("receiver: enqueued frame \(framesEnqueued) (layer status \(layer.status.rawValue), ready \(layer.isReadyForMoreMediaData))")
+            }
         }
     }
 
     private func requestKeyframe() {
-        guard let c = videoConn else { return }
-        send(c, packet(Pkt.keyframe, Data([0])))
+        q.async { [weak self] in
+            guard let self = self, let c = self.videoConn else { return }
+            self.send(c, packet(Pkt.keyframe, Data([0])))
+        }
+    }
+
+    // MARK: Local cursor
+
+    /// Hides the real cursor only while it is over the receiver window and video is showing.
+    private func updateLocalCursor() {
+        guard let w = window, w.isVisible, streamingOnScreen, NSApp.isActive, w.isKeyWindow else {
+            showLocalCursor()
+            return
+        }
+        let inside = w.frame.contains(NSEvent.mouseLocation)
+        if inside && !keepLocalCursor {
+            hideLocalCursor()
+        } else {
+            showLocalCursor()
+        }
+    }
+
+    private func hideLocalCursor() {
+        guard !localCursorHidden else { return }
+        localCursorHidden = true
+        NSCursor.hide()
+        log("receiver: real cursor hidden over video (⌘K shows it)")
+    }
+
+    private func showLocalCursor() {
+        guard localCursorHidden else { return }
+        localCursorHidden = false
+        NSCursor.unhide()
     }
 
     // MARK: Auth
@@ -444,6 +701,7 @@ final class Receiver {
         }
         if a.ctrl {
             if ctrlConn !== c { ctrlConn?.cancel(); ctrlConn = c }
+            lastPacket = Date()
             send(c, packet(Pkt.authResult, Data([1])))
             log("receiver: control channel from \(a.name)")
             return
@@ -464,17 +722,30 @@ final class Receiver {
         if let old = videoConn, old !== c { old.cancel() }
         videoConn = c
         videoAuthorized = true
+        lastPacket = Date()
         sps = nil; pps = nil; fmt = nil
+        // Order the reset before the sender can send a frame on this new connection.
+        resetFeed()
         DispatchQueue.main.async { [weak self] in
-            self?.layer.flush()
-            self?.overlay.pointer = nil
-            self?.overlay.idleText = nil
-            self?.window?.title = "ScreenLink — streaming from \(name)"
-            self?.window?.makeKeyAndOrderFront(nil)
+            guard let self = self else { return }
+            if self.window == nil { self.buildWindow() }
+            self.installLayer(hidden: false)
+            self.overlay.pointer = nil
+            self.overlay.idleText = "⌘K shows your cursor"
+            self.hintWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.streamingOnScreen else { return }
+                self.overlay.idleText = nil
+            }
+            self.hintWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+            self.streamingOnScreen = true
+            self.window?.title = "ScreenLink — streaming from \(name)"
+            self.window?.makeKeyAndOrderFront(nil)
         }
         send(c, packet(Pkt.authResult, Data([1])))
         sendHello(to: c)
-        log("receiver: streaming from \(name)")
+        log("receiver: streaming from \(name) — waiting for video")
     }
 
     private func connectionClosed(_ c: NWConnection) {
@@ -483,18 +754,35 @@ final class Receiver {
         videoConn = nil
         videoAuthorized = false
         sps = nil; pps = nil; fmt = nil
+        resetFeed()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            // Drop the last picture so the window goes black, then show the waiting text.
-            self.layer.flush()
-            self.layer.backgroundColor = NSColor.black.cgColor
+            self.hintWork?.cancel(); self.hintWork = nil
+            self.streamingOnScreen = false
+            self.showLocalCursor()
+            // A brand-new hidden layer: Yosemite can keep the last picture on a flushed one.
+            self.installLayer(hidden: true)
             self.overlay.pointer = nil
             self.overlay.cursorImage = nil
             self.overlay.videoSize = .zero
             self.overlay.idleText = self.waitingText
             self.window?.title = "ScreenLink — waiting for connection"
+            self.window?.makeKeyAndOrderFront(nil)
         }
         log("receiver: sender disconnected — waiting for connection")
+    }
+
+    /// Replaces the display layer with a clean one. Main thread only. The old layer's
+    /// media request is stopped on `mediaDataQueue`, the queue that owns it.
+    private func installLayer(hidden: Bool) {
+        let old = layer
+        let fresh = AVSampleBufferDisplayLayer()
+        fresh.videoGravity = .resizeAspect
+        fresh.backgroundColor = NSColor.black.cgColor
+        fresh.isHidden = hidden
+        layer = fresh
+        videoView?.layer = fresh
+        mediaDataQueue.async { old.stopRequestingMediaData() }
     }
 
     private func reject(_ c: NWConnection) {

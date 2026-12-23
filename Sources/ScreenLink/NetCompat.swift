@@ -240,6 +240,10 @@ final class NWConnection {
     let endpoint: NWEndpoint
     private let params: NWParameters
     private let io = DispatchQueue(label: "screenlink.net.connection")
+    /// Reads run on their own queue: `readSome` waits for data while it is on the queue, so
+    /// sharing one queue with writes would stop every send until the next packet arrives from
+    /// the peer. Both sides wait on the other, and no video ever leaves the sender.
+    private let readQ = DispatchQueue(label: "screenlink.net.connection.read")
     private let lock = NSLock()
     private var fd: Int32 = -1
     private var userQueue: DispatchQueue?
@@ -457,7 +461,7 @@ final class NWConnection {
 
     func receive(minimumIncompleteLength: Int, maximumLength: Int,
                  completion: @escaping (Data?, ContentContext?, Bool, NWError?) -> Void) {
-        io.async { [weak self] in
+        readQ.async { [weak self] in
             guard let self = self else { return }
             let (data, error) = self.readSome(minimum: minimumIncompleteLength, maximum: maximumLength)
             // A closed or broken connection is a state change too: report it so the owner
